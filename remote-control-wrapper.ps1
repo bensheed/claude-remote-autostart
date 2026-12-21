@@ -34,16 +34,19 @@ param(
     # via a persisted history file. Independent of the exponential backoff
     # so that a bug or a Task-Scheduler-driven restart can't bypass it.
     [int]$MaxLaunchesPerHour         = 20,
-    # After the wrapper gives up (hit MaxConsecutiveFailures), stay idle
-    # for at least this long before any new launch attempt, even if the
-    # wrapper process itself was restarted (by Task Scheduler or manually).
-    [int]$GiveupCooldownSeconds      = 1800
+    # After MaxConsecutiveFailures, stay idle for this long before each new
+    # launch attempt, even if the wrapper process itself was restarted (by
+    # Task Scheduler or manually). The wrapper keeps retrying at this pace
+    # until a session becomes healthy again.
+    [int]$GiveupCooldownSeconds      = 1800,
+    # Full path to claude.exe. Leave empty to auto-detect.
+    [string]$ClaudeExe               = ''
 )
 
 $ErrorActionPreference = 'Continue'
 
-$nodeExe = 'C:\Program Files\nodejs\node.exe'
-$cliJs   = Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code\cli.js'
+$configDir       = if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR } else { Join-Path $env:USERPROFILE '.claude' }
+$credentialsFile = Join-Path $configDir '.credentials.json'
 
 $logDir     = Join-Path $env:USERPROFILE '.claude\remote-control-logs'
 $null       = New-Item -ItemType Directory -Force -Path $logDir
@@ -58,11 +61,11 @@ $debugLog   = Join-Path $logDir 'debug.log'
 # user may have started interactively from the same machine.
 $pidFile = Join-Path $logDir 'child.pid'
 
-# The bridge pointer records the last environment id so a restarted session
-# can re-register under the same environment. Reusing a *live* environment is
-# fine, but reusing one the server has already dropped is exactly how a
-# session becomes a ghost (keeps polling 200 but is invisible on claude.ai).
-# We clear this before every launch so each session registers fresh. Derived
+# The bridge pointer records the last environment and session, so a relaunch
+# resumes them. Without it the server refuses a relaunch ("This folder is
+# already served by ...") until the old registration expires, so keep it
+# except after a ghost: an environment that keeps polling 200 but is invisible
+# on claude.ai must not be resumed (see $freshEnvironment). Derived
 # from the working dir ($env:USERPROFILE) the same way the CLI encodes project
 # dirs: replace ':' and '\' with '-'.
 $bridgePointer = Join-Path $env:USERPROFILE (".claude\projects\" + ($env:USERPROFILE -replace '[:\\]','-') + "\bridge-pointer.json")
@@ -152,13 +155,206 @@ foreach ($path in @($wrapperLog, $outputLog, $errorLog, $debugLog)) {
 Write-WrapLog '=========================================='
 Write-WrapLog "wrapper starting (SessionNamePrefix='$SessionNamePrefix' PermissionMode='$PermissionMode' PID=$PID PS=$($PSVersionTable.PSVersion))"
 
-if (-not (Test-Path $nodeExe)) { Write-WrapLog "FATAL: node.exe not at $nodeExe"; exit 1 }
-if (-not (Test-Path $cliJs))   { Write-WrapLog "FATAL: cli.js not at $cliJs";   exit 1 }
+$script:placeholderWarned = $false
+
+function Test-ClaudeExe([string]$Path) {
+    # The npm package ships bin\claude.exe as a small text placeholder that its
+    # install script replaces. If npm skipped that script, the file exists but
+    # can't run, so check for the executable header and not just the path.
+    if (-not (Test-Path $Path -PathType Leaf)) { return $false }
+    $b0 = 0; $b1 = 0
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+        try { $b0 = $fs.ReadByte(); $b1 = $fs.ReadByte() } finally { $fs.Dispose() }
+    } catch { return $false }
+    if ($b0 -eq 0x4D -and $b1 -eq 0x5A) { return $true }
+    if (-not $script:placeholderWarned) {
+        Write-WrapLog "Warning: $Path is not a real executable; the Claude Code npm install looks incomplete (its install script did not run). Skipping it."
+        $script:placeholderWarned = $true
+    }
+    return $false
+}
+
+function Resolve-ClaudeLaunch {
+    # Returns @{ File; Prefix } for launching the CLI, or $null if not found.
+    # Always targets the real executable rather than the claude.cmd shim, so
+    # the PID we track is the CLI itself and not a cmd.exe parent.
+    if ($ClaudeExe) {
+        if (Test-ClaudeExe $ClaudeExe) { return @{ File = $ClaudeExe; Prefix = @() } }
+        return $null
+    }
+    $npmPkg = Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code'
+    foreach ($exe in @(
+        (Join-Path $npmPkg 'bin\claude.exe'),
+        (Join-Path $env:USERPROFILE '.local\bin\claude.exe')
+    )) {
+        if (Test-ClaudeExe $exe) { return @{ File = $exe; Prefix = @() } }
+    }
+    # Older npm releases shipped cli.js and need Node to run it.
+    $nodeExe = 'C:\Program Files\nodejs\node.exe'
+    $cliJs   = Join-Path $npmPkg 'cli.js'
+    if ((Test-Path $cliJs) -and (Test-Path $nodeExe)) {
+        return @{ File = $nodeExe; Prefix = @((QuoteArg $cliJs)) }
+    }
+    return $null
+}
+
+function Get-ErrorLines([int]$Last = 200) {
+    # Non-blank lines the last child wrote to stderr. Start-Process truncates
+    # this file on every launch, so these always belong to the last child.
+    try {
+        return @(Get-Content $errorLog -Tail $Last -Encoding UTF8 -ErrorAction Stop | Where-Object { $_.Trim() })
+    } catch { return @() }
+}
+
+function Test-SignedOutText([string[]]$Lines) {
+    # No stored login, or a stored login the server rejected. Only the fatal
+    # "Error:" lines count, because warnings (e.g. about a login that expires
+    # soon) mention the same commands. The lookbehind keeps URLs that end in
+    # /login from matching.
+    $fatal = @($Lines) -match '^\s*(\[[^\]]*\]\s*)?Error:'
+    return [bool]($fatal -match 'must be logged in|claude auth login|Authentication failed \(401\)|(?<![\w./])/login\b')
+}
+
+function Get-ShortHash([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))) } finally { $sha.Dispose() }
+}
+
+function Get-FileLoginId {
+    # Identifies the login in the credentials file, or '' if it holds none.
+    # Hashes the login itself because the CLI also rewrites this file for
+    # unrelated credentials (e.g. MCP). Never logged.
+    try {
+        $c = Get-Content $credentialsFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+        if ($c.claudeAiOauth.accessToken) { return 'file:' + (Get-ShortHash $c.claudeAiOauth.accessToken) }
+    } catch {}
+    return ''
+}
+
+function Get-CliLoginId {
+    # Same, but asks the CLI. Covers logins kept outside the credentials file,
+    # such as in Windows Credential Manager. Not used when the file has a
+    # login, because the CLI still reports a revoked one as logged in.
+    $p = $null
+    try {
+        $cli = Resolve-ClaudeLaunch
+        if (-not $cli) { return '' }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName               = $cli.File
+        $psi.Arguments              = (@($cli.Prefix) + 'auth', 'status', '--json') -join ' '
+        $psi.WorkingDirectory       = $env:USERPROFILE
+        $psi.UseShellExecute        = $false
+        $psi.CreateNoWindow         = $true
+        $psi.RedirectStandardInput  = $true
+        $psi.RedirectStandardOutput = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+        $read = $p.StandardOutput.ReadToEndAsync()
+        if (-not $read.Wait(20000)) { return '' }
+        $s = $read.Result | ConvertFrom-Json -ErrorAction Stop
+        if ($s.loggedIn) { return 'cli:' + (Get-ShortHash "$($s.authMethod)|$($s.email)|$($s.loginExpiresAt)") }
+    } catch {
+    } finally {
+        if ($p) {
+            try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+            $p.Dispose()
+        }
+    }
+    return ''
+}
+
+function Get-LoginId {
+    $id = Get-FileLoginId
+    if (-not $id) { $id = Get-CliLoginId }
+    return $id
+}
+
+function Wait-ForSignIn([string]$LoginAtLaunch, [int]$TimeoutSeconds) {
+    # Returns $true once the stored login differs from the one the failed
+    # launch used, or $false on timeout. The file is cheap to poll; asking the
+    # CLI starts a process, so do that less often.
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $nextCli  = Get-Date
+    while ((Get-Date) -lt $deadline) {
+        $id = Get-FileLoginId
+        if (-not $id -and (Get-Date) -ge $nextCli) {
+            $id = Get-CliLoginId
+            $nextCli = (Get-Date).AddSeconds(30)
+        }
+        if ($id -and $id -ne $LoginAtLaunch) { return $true }
+        Start-Sleep -Seconds 5
+    }
+    return $false
+}
+
+function Show-SignInNotification {
+    # Clicking the toast opens Claude Code, which prompts for sign-in, via
+    # the claude-cli:// handler that the CLI registers.
+    try {
+        $canOpen = Test-Path 'HKCU:\Software\Classes\claude-cli'
+        $launch  = if ($canOpen) { ' activationType="protocol" launch="claude-cli://open"' } else { '' }
+        $body    = if ($canOpen) { 'Click to open Claude Code and sign in. Remote control will reconnect by itself.' }
+                   else { 'Open Claude Code and sign in. Remote control will reconnect by itself.' }
+        $null = [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+        $null = [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom, ContentType = WindowsRuntime]
+        $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+        $xml.LoadXml("<toast$launch><visual><binding template=`"ToastGeneric`"><text>Claude remote control is signed out</text><text>$body</text></binding></visual></toast>")
+        $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
+        # Unpackaged scripts must borrow a registered app id to show a toast.
+        $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+        [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
+        Write-WrapLog 'Showed sign-in notification'
+    } catch {
+        Write-WrapLog "Warning: could not show sign-in notification: $_"
+    }
+}
+
+if (-not (Resolve-ClaudeLaunch)) {
+    Write-WrapLog "FATAL: Claude Code not found (ClaudeExe='$ClaudeExe'; also checked the npm package and ~\.local\bin)"
+    exit 1
+}
 
 # Log the resolved bridge-pointer path once so a wrong path assumption (e.g.
 # a future CLI changing where it writes the pointer) is diagnosable rather
 # than a silent no-op. We re-verify after the first healthy session below.
 Write-WrapLog "Bridge pointer path: $bridgePointer (exists=$(Test-Path $bridgePointer))"
+
+# Sends Ctrl+C to another process's console. Runs in a separate PowerShell
+# because a process can only be attached to one console, and detaching the
+# wrapper from its own (or getting hit by the Ctrl+C) would be unsafe.
+$ctrlCScript = @'
+$sig = '[DllImport("kernel32.dll")] public static extern bool FreeConsole();' +
+       '[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint pid);' +
+       '[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);' +
+       '[DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint evt, uint group);'
+Add-Type -Namespace Wrapper -Name Console -MemberDefinition $sig
+$null = [Wrapper.Console]::FreeConsole()
+if (-not [Wrapper.Console]::AttachConsole(__PID__)) { exit 1 }
+$null = [Wrapper.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+if (-not [Wrapper.Console]::GenerateConsoleCtrlEvent(0, 0)) { exit 1 }
+exit 0
+'@
+
+function Stop-RemoteControl([int]$Id, [int]$TimeoutSeconds = 20) {
+    # Ask the CLI to shut down so it tells the server it is going offline and
+    # stops its sessions. Force-kill only if it doesn't exit in time.
+    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $p) { return }
+    try {
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ctrlCScript.Replace('__PID__', "$Id")))
+        $helper  = Start-Process powershell.exe -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded" -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if ($p.WaitForExit($TimeoutSeconds * 1000)) {
+            Write-WrapLog "PID $Id shut down cleanly"
+            return
+        }
+        if (-not $helper.HasExited) { Stop-Process -Id $helper.Id -Force -ErrorAction SilentlyContinue }
+    } catch {
+        Write-WrapLog "Warning: could not send Ctrl+C to PID ${Id}: $_"
+    }
+    Write-WrapLog "PID $Id did not shut down cleanly; force-killing."
+    Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+}
 
 function Kill-PidFromFile {
     if (-not (Test-Path $pidFile)) { return }
@@ -166,16 +362,16 @@ function Kill-PidFromFile {
         $stalePid = [int](Get-Content $pidFile -Raw -ErrorAction Stop).Trim()
     } catch { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue; return }
     $stale = Get-CimInstance Win32_Process -Filter "ProcessId=$stalePid" -ErrorAction SilentlyContinue
-    if ($stale -and $stale.Name -eq 'node.exe' -and $stale.CommandLine -like '*remote-control*') {
-        Write-WrapLog "Killing stale remote-control PID $stalePid (from $pidFile)"
-        Stop-Process -Id $stalePid -Force -ErrorAction SilentlyContinue
+    if ($stale -and $stale.Name -in @('claude.exe', 'node.exe') -and $stale.CommandLine -like '*remote-control*') {
+        Write-WrapLog "Stopping stale remote-control PID $stalePid (from $pidFile)"
+        Stop-RemoteControl $stalePid
     }
     Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
 }
 
 function Clear-BridgePointer {
-    # Remove the stale environment pointer so the next launch registers a
-    # fresh environment instead of reusing one that may already be dead.
+    # Remove the environment pointer so the next launch registers a fresh
+    # environment instead of resuming the last one.
     if (Test-Path $bridgePointer) {
         try {
             Move-Item -Force $bridgePointer "$bridgePointer.prev" -ErrorAction Stop
@@ -270,16 +466,22 @@ if ($state.lastGiveupAt) {
 }
 
 $quickExitCount = 0
+$signInNotified = $false
+$signInCount = 0
+$freshEnvironment = $false
 
 while ($true) {
     # Global rate ceiling — enforced across wrapper restarts. If we are
     # at or above the hourly cap, sleep until the oldest launch in the
     # window falls off. Safety net against any bug that could otherwise
     # iterate the loop faster than the exponential backoff.
-    $state = Read-State
-    $recentCount = Get-RecentLaunchCount $state 3600
-    if ($recentCount -ge $MaxLaunchesPerHour) {
-        $oldest = [DateTime]::Parse(@($state.launches)[0]).ToUniversalTime()
+    while ($true) {
+        $state = Read-State
+        $recentCount = Get-RecentLaunchCount $state 3600
+        if ($recentCount -lt $MaxLaunchesPerHour) { break }
+        # state.launches also holds launches older than the window, so index
+        # back from the end to find the one that has to expire first.
+        $oldest = [DateTime]::Parse(@($state.launches)[-$MaxLaunchesPerHour]).ToUniversalTime()
         $wait = 3600 - [int]((Get-Date).ToUniversalTime() - $oldest).TotalSeconds + 5
         if ($wait -lt 30) { $wait = 30 }
         Write-WrapLog "Rate ceiling hit: $recentCount launches in last hour (cap=$MaxLaunchesPerHour); sleeping ${wait}s."
@@ -297,29 +499,37 @@ while ($true) {
     # remote-control specifically so wrappers like this one can avoid the
     # "name already registered" 500 from /v1/environments/bridge.
     $argList = @(
-        (QuoteArg $cliJs),
         'remote-control',
         '--remote-control-session-name-prefix', (QuoteArg $SessionNamePrefix),
         '--permission-mode', (QuoteArg $PermissionMode),
         '--debug-file', (QuoteArg $debugLog)
     )
 
-    # Force a fresh environment registration each launch so a server-dropped
-    # environment can never be silently reused into a ghost session.
-    Clear-BridgePointer
+    if ($freshEnvironment) {
+        Clear-BridgePointer
+        $freshEnvironment = $false
+    }
 
-    Write-WrapLog "Launching (attempt, quickExitCount=$quickExitCount, lastHour=$recentCount): $nodeExe $($argList -join ' ')"
+    # Resolved per launch because a CLI update can move the executable.
+    $cli = Resolve-ClaudeLaunch
+    if ($cli) { $argList = @($cli.Prefix) + $argList }
+    $loginAtLaunch = Get-LoginId
+
+    Write-WrapLog "Launching (attempt, quickExitCount=$quickExitCount, lastHour=$recentCount): $($cli.File) $($argList -join ' ')"
     $launchTime = Get-Date
     # Record the launch in persistent state BEFORE starting, so even a
     # crash between Start-Process and the state write cannot under-count.
     $state.launches = @(@($state.launches) + $launchTime.ToUniversalTime().ToString('o'))
     Write-State $state
     try {
-        $proc = Start-Process -FilePath $nodeExe -ArgumentList $argList `
+        if (-not $cli) { throw 'Claude Code executable not found' }
+        $proc = Start-Process -FilePath $cli.File -ArgumentList $argList `
             -WorkingDirectory $env:USERPROFILE `
             -RedirectStandardOutput $outputLog `
             -RedirectStandardError  $errorLog `
             -WindowStyle Hidden -PassThru -ErrorAction Stop
+        # Without a cached handle, PS 5.1 returns a blank ExitCode later.
+        $null = $proc.Handle
     } catch {
         Write-WrapLog "Failed to start: $_"
         $quickExitCount++
@@ -329,7 +539,7 @@ while ($true) {
         continue
     }
 
-    Write-WrapLog "Started node PID $($proc.Id)"
+    Write-WrapLog "Started PID $($proc.Id)"
     try { Set-Content -Path $pidFile -Value $proc.Id -ErrorAction Stop } catch {
         Write-WrapLog "Warning: failed to write PID file $pidFile : $_"
     }
@@ -359,7 +569,7 @@ while ($true) {
                 # CLI's pointer location is likely wrong and Clear-BridgePointer
                 # is a silent no-op -- surface that once so it's diagnosable.
                 if (-not $pointerWarned -and -not (Test-Path $bridgePointer)) {
-                    Write-WrapLog "Warning: no bridge pointer at $bridgePointer after session became healthy; fresh-registration defense may be inert (CLI pointer path may have changed)."
+                    Write-WrapLog "Warning: no bridge pointer at $bridgePointer after session became healthy; clearing it after a ghost may have no effect (CLI pointer path may have changed)."
                     $pointerWarned = $true
                 }
             }
@@ -368,8 +578,8 @@ while ($true) {
         if ($everHealthy -and $lastHealthy) {
             $since = [int]((Get-Date) - $lastHealthy).TotalSeconds
             if ($since -gt $StallSeconds) {
-                Write-WrapLog "STALL: no TCP:443 Established for ${since}s -> killing PID $($proc.Id)"
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                Write-WrapLog "STALL: no TCP:443 Established for ${since}s -> stopping PID $($proc.Id)"
+                Stop-RemoteControl $proc.Id
                 $reason = "stalled-${since}s"
                 break
             }
@@ -385,9 +595,10 @@ while ($true) {
         $appended = Read-AppendedText -Path $debugLog -Offset $ghostOffset
         $ghostOffset = $appended.Offset
         if ($aliveSeconds -ge $GhostReuseGraceSeconds -and (Test-ReuseMarker $appended.Text)) {
-            Write-WrapLog "GHOST: detected mid-session environment reuse -> killing PID $($proc.Id) to re-register fresh"
-            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+            Write-WrapLog "GHOST: detected mid-session environment reuse -> stopping PID $($proc.Id) to re-register fresh"
+            Stop-RemoteControl $proc.Id
             $reason = "ghost-reuse"
+            $freshEnvironment = $true
             break
         }
 
@@ -405,21 +616,68 @@ while ($true) {
                     $idleUnknownWarned = $true
                 }
             } elseif ($idleFor -ge $IdleRecycleSeconds) {
-                Write-WrapLog "RECYCLE: session lived ${aliveSeconds}s and idle ${idleFor}s -> killing PID $($proc.Id) for fresh registration"
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                Write-WrapLog "RECYCLE: session lived ${aliveSeconds}s and idle ${idleFor}s -> stopping PID $($proc.Id) for fresh registration"
+                Stop-RemoteControl $proc.Id
                 $reason = "lifetime-recycle"
+                $freshEnvironment = $true
                 break
             }
         }
     }
 
     try { $proc.WaitForExit(5000) | Out-Null } catch {}
-    if (-not $reason) {
+    # $reason is only set above when the wrapper killed the child.
+    $exitedOnItsOwn = -not $reason
+    if ($exitedOnItsOwn) {
         $code = 'unknown'
         try { $code = $proc.ExitCode } catch {}
         $reason = "exited-code-$code"
     }
     $lifetime = [int]((Get-Date) - $launchTime).TotalSeconds
+
+    # The next launch overwrites output.err, so keep the telling line here:
+    # the first one from a failed start, the latest one from a long session.
+    $errorLines = @(Get-ErrorLines)
+    if ($errorLines.Count -gt 0) {
+        $errorLine = $(if ($everHealthy) { $errorLines[-1] } else { $errorLines[0] }).Trim()
+        if ($errorLine.Length -gt 300) { $errorLine = $errorLine.Substring(0, 300) + '...' }
+        Write-WrapLog "stderr: $errorLine"
+    }
+
+    # Signed out: relaunching cannot help until the user signs in, so wait for
+    # that instead of spending the backoff budget. The timeout retries anyway
+    # in case we can't see the new login.
+    # Only a failed start counts. A session that was healthy may have printed a
+    # sign-in warning hours ago, so it takes the normal quick relaunch below;
+    # if it really is signed out, that launch fails at once and lands here.
+    $signedOut = $exitedOnItsOwn -and -not $everHealthy -and $proc.ExitCode -ne 0 -and (Test-SignedOutText $errorLines)
+    if ($signedOut) {
+        # A login only the CLI can see may look the same after signing in
+        # again (its expiry can be blank), so recheck that case sooner.
+        $recheck = $GiveupCooldownSeconds
+        if ($loginAtLaunch -like 'cli:*') { $recheck = [Math]::Min(300, $recheck) }
+        Write-WrapLog "SIGNED OUT: PID $($proc.Id) gone ($reason, lifetime=${lifetime}s). Waiting for sign-in (rechecking in ${recheck}s regardless)."
+        if (-not $signInNotified) {
+            Show-SignInNotification
+            $signInNotified = $true
+        }
+        if (Wait-ForSignIn $loginAtLaunch $recheck) {
+            # Reconnect promptly after the first sign-in, but back off if new
+            # logins keep being rejected, so we don't run into the hourly cap.
+            # Rechecks without a new login don't count.
+            $signInCount++
+            $delay = if ($signInCount -le 1) { 5 } else {
+                [Math]::Min($BaseCooldownSeconds * [Math]::Pow(2, $signInCount - 2), $MaxCooldownSeconds)
+            }
+            Write-WrapLog "Sign-in detected; relaunching in ${delay}s"
+            Start-Sleep -Seconds $delay
+        } else {
+            $signInCount = 0
+        }
+        continue
+    }
+    $signInCount = 0
+    if ($everHealthy) { $signInNotified = $false }
 
     # When a recycle/exit should NOT count toward backoff+giveup:
     #  - the session had become healthy (a working session whose environment
@@ -427,7 +685,7 @@ while ($true) {
     #  - the idle lifetime cap fired (only ever past the healthy threshold).
     # A ghost-reuse that fires *before* the session was ever healthy is treated
     # as a real failure: it accrues quickExitCount, so a deterministically
-    # ghosting (broken) environment escalates to the GIVING UP cooldown instead
+    # ghosting (broken) environment escalates to the SLOW RETRY pace instead
     # of relaunching at the hourly ceiling forever.
     $noPenaltyExit = $everHealthy -or ($reason -eq 'lifetime-recycle')
 
@@ -447,17 +705,20 @@ while ($true) {
     Write-WrapLog "PID $($proc.Id) gone ($reason, lifetime=${lifetime}s, healthy=$everHealthy). Cooldown ${cooldown}s."
 
     if ($quickExitCount -ge $MaxConsecutiveFailures) {
-        # Record the giveup in persistent state so a Task-Scheduler-driven
-        # restart can't silently bypass the cooldown window. Exit 0 (not 1)
-        # so Windows Task Scheduler's RestartOnFailure policy doesn't
-        # immediately relaunch us — if it does anyway, the giveup-cooldown
-        # check at wrapper startup enforces an extra ${GiveupCooldownSeconds}s
-        # idle window.
+        # Stay alive and probe once per cooldown: exiting here would leave
+        # the machine offline until the next logon. The marker is persisted
+        # so a restarted wrapper can't bypass the cooldown window.
         $state = Read-State
         $state.lastGiveupAt = (Get-Date).ToUniversalTime().ToString('o')
         Write-State $state
-        Write-WrapLog "GIVING UP: $quickExitCount consecutive unhealthy launches (max=$MaxConsecutiveFailures). Enforcing ${GiveupCooldownSeconds}s persistent cooldown before any restart."
-        exit 0
+        Write-WrapLog "SLOW RETRY: $quickExitCount consecutive unhealthy launches (max=$MaxConsecutiveFailures). Next attempt in ${GiveupCooldownSeconds}s."
+        Start-Sleep -Seconds $GiveupCooldownSeconds
+        $state = Read-State
+        $state.lastGiveupAt = $null
+        Write-State $state
+        # One more failure returns here; a healthy session resets the count.
+        $quickExitCount = $MaxConsecutiveFailures - 1
+        continue
     }
 
     Start-Sleep -Seconds $cooldown
