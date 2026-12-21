@@ -155,12 +155,32 @@ foreach ($path in @($wrapperLog, $outputLog, $errorLog, $debugLog)) {
 Write-WrapLog '=========================================='
 Write-WrapLog "wrapper starting (SessionNamePrefix='$SessionNamePrefix' PermissionMode='$PermissionMode' PID=$PID PS=$($PSVersionTable.PSVersion))"
 
+$script:placeholderWarned = $false
+
+function Test-ClaudeExe([string]$Path) {
+    # The npm package ships bin\claude.exe as a small text placeholder that its
+    # install script replaces. If npm skipped that script, the file exists but
+    # can't run, so check for the executable header and not just the path.
+    if (-not (Test-Path $Path -PathType Leaf)) { return $false }
+    $b0 = 0; $b1 = 0
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]'ReadWrite, Delete')
+        try { $b0 = $fs.ReadByte(); $b1 = $fs.ReadByte() } finally { $fs.Dispose() }
+    } catch { return $false }
+    if ($b0 -eq 0x4D -and $b1 -eq 0x5A) { return $true }
+    if (-not $script:placeholderWarned) {
+        Write-WrapLog "Warning: $Path is not a real executable; the Claude Code npm install looks incomplete (its install script did not run). Skipping it."
+        $script:placeholderWarned = $true
+    }
+    return $false
+}
+
 function Resolve-ClaudeLaunch {
     # Returns @{ File; Prefix } for launching the CLI, or $null if not found.
     # Always targets the real executable rather than the claude.cmd shim, so
     # the PID we track is the CLI itself and not a cmd.exe parent.
     if ($ClaudeExe) {
-        if (Test-Path $ClaudeExe) { return @{ File = $ClaudeExe; Prefix = @() } }
+        if (Test-ClaudeExe $ClaudeExe) { return @{ File = $ClaudeExe; Prefix = @() } }
         return $null
     }
     $npmPkg = Join-Path $env:APPDATA 'npm\node_modules\@anthropic-ai\claude-code'
@@ -168,7 +188,7 @@ function Resolve-ClaudeLaunch {
         (Join-Path $npmPkg 'bin\claude.exe'),
         (Join-Path $env:USERPROFILE '.local\bin\claude.exe')
     )) {
-        if (Test-Path $exe) { return @{ File = $exe; Prefix = @() } }
+        if (Test-ClaudeExe $exe) { return @{ File = $exe; Prefix = @() } }
     }
     # Older npm releases shipped cli.js and need Node to run it.
     $nodeExe = 'C:\Program Files\nodejs\node.exe'
@@ -179,33 +199,87 @@ function Resolve-ClaudeLaunch {
     return $null
 }
 
-function Get-ErrorLines {
+function Get-ErrorLines([int]$Last = 200) {
     # Non-blank lines the last child wrote to stderr. Start-Process truncates
     # this file on every launch, so these always belong to the last child.
     try {
-        return @(Get-Content $errorLog -TotalCount 200 -Encoding UTF8 -ErrorAction Stop | Where-Object { $_.Trim() })
+        return @(Get-Content $errorLog -Tail $Last -Encoding UTF8 -ErrorAction Stop | Where-Object { $_.Trim() })
     } catch { return @() }
 }
 
-function Get-CredentialStamp {
-    try { return (Get-Item $credentialsFile -Force -ErrorAction Stop).LastWriteTimeUtc.Ticks } catch { return 0 }
+function Test-SignedOutText([string[]]$Lines) {
+    # No stored login, or a stored login the server rejected. The lookbehind
+    # keeps URLs that end in /login from matching.
+    return [bool]($Lines -match 'must be logged in|claude auth login|Authentication failed \(401\)|(?<![\w./])/login\b')
 }
 
-function Test-HasLogin {
-    # Presence check only; the token itself is never logged.
+function Get-ShortHash([string]$Text) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))) } finally { $sha.Dispose() }
+}
+
+function Get-FileLoginId {
+    # Identifies the login in the credentials file, or '' if it holds none.
+    # Hashes the login itself because the CLI also rewrites this file for
+    # unrelated credentials (e.g. MCP). Never logged.
     try {
         $c = Get-Content $credentialsFile -Raw -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
-        return [bool]$c.claudeAiOauth.accessToken
-    } catch { return $false }
+        if ($c.claudeAiOauth.accessToken) { return 'file:' + (Get-ShortHash $c.claudeAiOauth.accessToken) }
+    } catch {}
+    return ''
 }
 
-function Wait-ForSignIn([long]$StampAtLaunch, [int]$TimeoutSeconds) {
-    # Returns $true once a login newer than the failed launch is stored, or
-    # $false on timeout. Checking for a login as well as a newer file matters
-    # because the CLI keeps other credentials (e.g. MCP) in the same file.
+function Get-CliLoginId {
+    # Same, but asks the CLI. Covers logins kept outside the credentials file,
+    # such as in Windows Credential Manager. Not used when the file has a
+    # login, because the CLI still reports a revoked one as logged in.
+    $p = $null
+    try {
+        $cli = Resolve-ClaudeLaunch
+        if (-not $cli) { return '' }
+        $psi = New-Object System.Diagnostics.ProcessStartInfo
+        $psi.FileName               = $cli.File
+        $psi.Arguments              = (@($cli.Prefix) + 'auth', 'status', '--json') -join ' '
+        $psi.WorkingDirectory       = $env:USERPROFILE
+        $psi.UseShellExecute        = $false
+        $psi.CreateNoWindow         = $true
+        $psi.RedirectStandardInput  = $true
+        $psi.RedirectStandardOutput = $true
+        $p = [System.Diagnostics.Process]::Start($psi)
+        $p.StandardInput.Close()
+        $read = $p.StandardOutput.ReadToEndAsync()
+        if (-not $read.Wait(20000)) { return '' }
+        $s = $read.Result | ConvertFrom-Json -ErrorAction Stop
+        if ($s.loggedIn) { return 'cli:' + (Get-ShortHash "$($s.authMethod)|$($s.email)|$($s.loginExpiresAt)") }
+    } catch {
+    } finally {
+        if ($p) {
+            try { if (-not $p.HasExited) { $p.Kill() } } catch {}
+            $p.Dispose()
+        }
+    }
+    return ''
+}
+
+function Get-LoginId {
+    $id = Get-FileLoginId
+    if (-not $id) { $id = Get-CliLoginId }
+    return $id
+}
+
+function Wait-ForSignIn([string]$LoginAtLaunch, [int]$TimeoutSeconds) {
+    # Returns $true once the stored login differs from the one the failed
+    # launch used, or $false on timeout. The file is cheap to poll; asking the
+    # CLI starts a process, so do that less often.
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $nextCli  = Get-Date
     while ((Get-Date) -lt $deadline) {
-        if ((Get-CredentialStamp) -ne $StampAtLaunch -and (Test-HasLogin)) { return $true }
+        $id = Get-FileLoginId
+        if (-not $id -and (Get-Date) -ge $nextCli) {
+            $id = Get-CliLoginId
+            $nextCli = (Get-Date).AddSeconds(30)
+        }
+        if ($id -and $id -ne $LoginAtLaunch) { return $true }
         Start-Sleep -Seconds 5
     }
     return $false
@@ -354,6 +428,7 @@ if ($state.lastGiveupAt) {
 
 $quickExitCount = 0
 $signInNotified = $false
+$signedOutCount = 0
 
 while ($true) {
     # Global rate ceiling — enforced across wrapper restarts. If we are
@@ -397,7 +472,7 @@ while ($true) {
     # Resolved per launch because a CLI update can move the executable.
     $cli = Resolve-ClaudeLaunch
     if ($cli) { $argList = @($cli.Prefix) + $argList }
-    $credentialStamp = Get-CredentialStamp
+    $loginAtLaunch = Get-LoginId
 
     Write-WrapLog "Launching (attempt, quickExitCount=$quickExitCount, lastHour=$recentCount): $($cli.File) $($argList -join ' ')"
     $launchTime = Get-Date
@@ -508,35 +583,51 @@ while ($true) {
     }
 
     try { $proc.WaitForExit(5000) | Out-Null } catch {}
-    if (-not $reason) {
+    # $reason is only set above when the wrapper killed the child.
+    $exitedOnItsOwn = -not $reason
+    if ($exitedOnItsOwn) {
         $code = 'unknown'
         try { $code = $proc.ExitCode } catch {}
         $reason = "exited-code-$code"
     }
     $lifetime = [int]((Get-Date) - $launchTime).TotalSeconds
 
-    # The next launch overwrites output.err, so keep its first line here.
+    # The next launch overwrites output.err, so keep the telling line here:
+    # the first one from a failed start, the latest one from a long session.
     $errorLines = @(Get-ErrorLines)
     if ($errorLines.Count -gt 0) {
-        $firstError = $errorLines[0].Trim()
-        if ($firstError.Length -gt 300) { $firstError = $firstError.Substring(0, 300) + '...' }
-        Write-WrapLog "stderr: $firstError"
+        $errorLine = $(if ($everHealthy) { $errorLines[-1] } else { $errorLines[0] }).Trim()
+        if ($errorLine.Length -gt 300) { $errorLine = $errorLine.Substring(0, 300) + '...' }
+        Write-WrapLog "stderr: $errorLine"
     }
-
-    if ($everHealthy) { $signInNotified = $false }
 
     # Signed out: relaunching cannot help until the user signs in, so wait for
     # that instead of spending the backoff budget. The timeout retries anyway
-    # in case the login is stored somewhere we don't watch.
-    if ($errorLines -match 'must be logged in|claude auth login') {
+    # in case we can't see the new login.
+    # Only a failed start counts. A session that was healthy may have printed a
+    # sign-in warning hours ago, so it takes the normal quick relaunch below;
+    # if it really is signed out, that launch fails at once and lands here.
+    $signedOut = $exitedOnItsOwn -and -not $everHealthy -and $proc.ExitCode -ne 0 -and (Test-SignedOutText $errorLines)
+    if ($signedOut) {
+        $signedOutCount++
         Write-WrapLog "SIGNED OUT: PID $($proc.Id) gone ($reason, lifetime=${lifetime}s). Waiting for sign-in (rechecking every ${GiveupCooldownSeconds}s regardless)."
         if (-not $signInNotified) {
             Show-SignInNotification
             $signInNotified = $true
         }
-        if (Wait-ForSignIn $credentialStamp $GiveupCooldownSeconds) { Write-WrapLog 'Sign-in detected; relaunching' }
+        if (Wait-ForSignIn $loginAtLaunch $GiveupCooldownSeconds) {
+            # Reconnect promptly after the first sign-in, but back off if new
+            # logins keep being rejected, so we don't run into the hourly cap.
+            $delay = if ($signedOutCount -le 1) { 5 } else {
+                [Math]::Min($BaseCooldownSeconds * [Math]::Pow(2, $signedOutCount - 2), $MaxCooldownSeconds)
+            }
+            Write-WrapLog "Sign-in detected; relaunching in ${delay}s"
+            Start-Sleep -Seconds $delay
+        }
         continue
     }
+    $signedOutCount = 0
+    if ($everHealthy) { $signInNotified = $false }
 
     # When a recycle/exit should NOT count toward backoff+giveup:
     #  - the session had become healthy (a working session whose environment

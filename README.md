@@ -13,8 +13,8 @@ PowerShell wrapper that keeps `claude remote-control` running on Windows. Auto-l
 - **Detects and recycles "ghost" sessions** — a session that keeps a TCP:443 connection and keeps getting `200` from `/work/poll` while the *environment* it registered has been dropped server-side, so it is network-alive but invisible/unresponsive on claude.ai. Two always-on defenses plus an optional fallback: (a) clears the bridge environment pointer before every launch so each session registers a brand-new environment instead of silently reusing a dead one; (b) the primary detector watches `debug.log` for a *mid-session* environment reuse (the ghost signature) using an **offset-based incremental scan** — it tracks a byte cursor rather than a fixed tail window, so a one-time marker can never scroll out of view before it's seen, and recycles immediately; (c) an **optional, off-by-default** lifetime cap (`MaxSessionLifetimeSeconds`) that recycles only when the session is also *idle*, so it never kills a conversation in flight. A recycle of a session that had become healthy (its environment was dropped while working) relaunches without backoff; a session that *ghosts before ever becoming healthy* is treated as a broken environment and escalates through the normal backoff → slow-retry path, so it can't relaunch at the hourly ceiling forever.
 - On unhealthy exits: exponential backoff (30s → 60s → 120s → ... → 900s).
 - After N consecutive unhealthy launches: drops to one attempt every 30 minutes and keeps going until a session is healthy again, so a long outage doesn't leave the machine offline until the next logon. The cooldown is persisted (`lastGiveupAt`), so restarting the wrapper doesn't bypass it.
-- **Detects a signed-out CLI**: shows a Windows notification that opens Claude Code when clicked, waits for the new sign-in, then reconnects by itself. This doesn't count toward the failure limit.
-- Logs each child's exit code and first stderr line to `wrapper.log`.
+- **Detects a signed-out CLI** (no login, or one the server rejects): shows a Windows notification that opens Claude Code when clicked, waits for the new sign-in, then reconnects by itself. This doesn't count toward the failure limit.
+- Logs each child's exit code and the most relevant stderr line to `wrapper.log`.
 - Enforces a hard ceiling of 20 launches per rolling hour, independent of backoff, to defend against any bug that could bypass the exponential pacing.
 
 ## Requirements
@@ -136,6 +136,8 @@ The wrapper also moves the CLI's bridge environment pointer (`~\.claude\projects
 **Wrapper starts but child dies within ~15s, `output.err` says `Error: timeout of 15000ms exceeded`.** The CLI's POST to `/v1/environments/bridge` is timing out. If this was preceded by many failed launches, you've likely tripped server-side rate limiting on new bridge registrations — wait 20-30 minutes and the wrapper's backoff + `GiveupCooldownSeconds` cooldown will handle the rest.
 
 **Wrapper logs `SIGNED OUT`.** The CLI has no valid sign-in. Click the notification, or open Claude Code and sign in; the wrapper reconnects within a few seconds.
+
+**Wrapper logs `... is not a real executable`.** npm installed Claude Code without running its install script, leaving a placeholder `claude.exe`. Reinstall with install scripts allowed, or use the native install, which the wrapper also detects.
 
 **Wrapper logs `FATAL: Claude Code not found`.** Install Claude Code in a default location, or add `-ClaudeExe "C:\path\to\claude.exe"` to the task action's arguments.
 
