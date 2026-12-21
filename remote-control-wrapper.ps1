@@ -317,6 +317,44 @@ if (-not (Resolve-ClaudeLaunch)) {
 # than a silent no-op. We re-verify after the first healthy session below.
 Write-WrapLog "Bridge pointer path: $bridgePointer (exists=$(Test-Path $bridgePointer))"
 
+# Sends Ctrl+C to another process's console. Runs in a separate PowerShell
+# because a process can only be attached to one console, and detaching the
+# wrapper from its own (or getting hit by the Ctrl+C) would be unsafe.
+$ctrlCScript = @'
+$sig = '[DllImport("kernel32.dll")] public static extern bool FreeConsole();' +
+       '[DllImport("kernel32.dll")] public static extern bool AttachConsole(uint pid);' +
+       '[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler, bool add);' +
+       '[DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint evt, uint group);'
+Add-Type -Namespace Wrapper -Name Console -MemberDefinition $sig
+$null = [Wrapper.Console]::FreeConsole()
+if (-not [Wrapper.Console]::AttachConsole(__PID__)) { exit 1 }
+$null = [Wrapper.Console]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+if (-not [Wrapper.Console]::GenerateConsoleCtrlEvent(0, 0)) { exit 1 }
+exit 0
+'@
+
+function Stop-RemoteControl([int]$Id, [int]$TimeoutSeconds = 20) {
+    # Ask the CLI to shut down so it deregisters from the server. After a
+    # plain kill the server still counts the folder as served and refuses new
+    # launches ("This folder is already served by ...") until the old
+    # registration expires. Force-kill only if it doesn't exit in time.
+    $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
+    if (-not $p) { return }
+    try {
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($ctrlCScript.Replace('__PID__', "$Id")))
+        $helper  = Start-Process powershell.exe -ArgumentList "-NoProfile -NonInteractive -EncodedCommand $encoded" -WindowStyle Hidden -PassThru -ErrorAction Stop
+        if ($p.WaitForExit($TimeoutSeconds * 1000)) {
+            Write-WrapLog "PID $Id shut down cleanly"
+            return
+        }
+        if (-not $helper.HasExited) { Stop-Process -Id $helper.Id -Force -ErrorAction SilentlyContinue }
+    } catch {
+        Write-WrapLog "Warning: could not send Ctrl+C to PID ${Id}: $_"
+    }
+    Write-WrapLog "PID $Id did not shut down cleanly; force-killing. The server may refuse new launches for a few minutes."
+    Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
+}
+
 function Kill-PidFromFile {
     if (-not (Test-Path $pidFile)) { return }
     try {
@@ -324,8 +362,8 @@ function Kill-PidFromFile {
     } catch { Remove-Item $pidFile -Force -ErrorAction SilentlyContinue; return }
     $stale = Get-CimInstance Win32_Process -Filter "ProcessId=$stalePid" -ErrorAction SilentlyContinue
     if ($stale -and $stale.Name -in @('claude.exe', 'node.exe') -and $stale.CommandLine -like '*remote-control*') {
-        Write-WrapLog "Killing stale remote-control PID $stalePid (from $pidFile)"
-        Stop-Process -Id $stalePid -Force -ErrorAction SilentlyContinue
+        Write-WrapLog "Stopping stale remote-control PID $stalePid (from $pidFile)"
+        Stop-RemoteControl $stalePid
     }
     Remove-Item $pidFile -Force -ErrorAction SilentlyContinue
 }
@@ -537,8 +575,8 @@ while ($true) {
         if ($everHealthy -and $lastHealthy) {
             $since = [int]((Get-Date) - $lastHealthy).TotalSeconds
             if ($since -gt $StallSeconds) {
-                Write-WrapLog "STALL: no TCP:443 Established for ${since}s -> killing PID $($proc.Id)"
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                Write-WrapLog "STALL: no TCP:443 Established for ${since}s -> stopping PID $($proc.Id)"
+                Stop-RemoteControl $proc.Id
                 $reason = "stalled-${since}s"
                 break
             }
@@ -554,8 +592,8 @@ while ($true) {
         $appended = Read-AppendedText -Path $debugLog -Offset $ghostOffset
         $ghostOffset = $appended.Offset
         if ($aliveSeconds -ge $GhostReuseGraceSeconds -and (Test-ReuseMarker $appended.Text)) {
-            Write-WrapLog "GHOST: detected mid-session environment reuse -> killing PID $($proc.Id) to re-register fresh"
-            try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+            Write-WrapLog "GHOST: detected mid-session environment reuse -> stopping PID $($proc.Id) to re-register fresh"
+            Stop-RemoteControl $proc.Id
             $reason = "ghost-reuse"
             break
         }
@@ -574,8 +612,8 @@ while ($true) {
                     $idleUnknownWarned = $true
                 }
             } elseif ($idleFor -ge $IdleRecycleSeconds) {
-                Write-WrapLog "RECYCLE: session lived ${aliveSeconds}s and idle ${idleFor}s -> killing PID $($proc.Id) for fresh registration"
-                try { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue } catch {}
+                Write-WrapLog "RECYCLE: session lived ${aliveSeconds}s and idle ${idleFor}s -> stopping PID $($proc.Id) for fresh registration"
+                Stop-RemoteControl $proc.Id
                 $reason = "lifetime-recycle"
                 break
             }
