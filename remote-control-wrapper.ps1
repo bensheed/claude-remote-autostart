@@ -61,11 +61,11 @@ $debugLog   = Join-Path $logDir 'debug.log'
 # user may have started interactively from the same machine.
 $pidFile = Join-Path $logDir 'child.pid'
 
-# The bridge pointer records the last environment id so a restarted session
-# can re-register under the same environment. Reusing a *live* environment is
-# fine, but reusing one the server has already dropped is exactly how a
-# session becomes a ghost (keeps polling 200 but is invisible on claude.ai).
-# We clear this before every launch so each session registers fresh. Derived
+# The bridge pointer records the last environment and session, so a relaunch
+# resumes them. Without it the server refuses a relaunch ("This folder is
+# already served by ...") until the old registration expires, so keep it
+# except after a ghost: an environment that keeps polling 200 but is invisible
+# on claude.ai must not be resumed (see $freshEnvironment). Derived
 # from the working dir ($env:USERPROFILE) the same way the CLI encodes project
 # dirs: replace ':' and '\' with '-'.
 $bridgePointer = Join-Path $env:USERPROFILE (".claude\projects\" + ($env:USERPROFILE -replace '[:\\]','-') + "\bridge-pointer.json")
@@ -208,9 +208,12 @@ function Get-ErrorLines([int]$Last = 200) {
 }
 
 function Test-SignedOutText([string[]]$Lines) {
-    # No stored login, or a stored login the server rejected. The lookbehind
-    # keeps URLs that end in /login from matching.
-    return [bool]($Lines -match 'must be logged in|claude auth login|Authentication failed \(401\)|(?<![\w./])/login\b')
+    # No stored login, or a stored login the server rejected. Only the fatal
+    # "Error:" lines count, because warnings (e.g. about a login that expires
+    # soon) mention the same commands. The lookbehind keeps URLs that end in
+    # /login from matching.
+    $fatal = @($Lines) -match '^\s*(\[[^\]]*\]\s*)?Error:'
+    return [bool]($fatal -match 'must be logged in|claude auth login|Authentication failed \(401\)|(?<![\w./])/login\b')
 }
 
 function Get-ShortHash([string]$Text) {
@@ -334,10 +337,8 @@ exit 0
 '@
 
 function Stop-RemoteControl([int]$Id, [int]$TimeoutSeconds = 20) {
-    # Ask the CLI to shut down so it deregisters from the server. After a
-    # plain kill the server still counts the folder as served and refuses new
-    # launches ("This folder is already served by ...") until the old
-    # registration expires. Force-kill only if it doesn't exit in time.
+    # Ask the CLI to shut down so it tells the server it is going offline and
+    # stops its sessions. Force-kill only if it doesn't exit in time.
     $p = Get-Process -Id $Id -ErrorAction SilentlyContinue
     if (-not $p) { return }
     try {
@@ -351,7 +352,7 @@ function Stop-RemoteControl([int]$Id, [int]$TimeoutSeconds = 20) {
     } catch {
         Write-WrapLog "Warning: could not send Ctrl+C to PID ${Id}: $_"
     }
-    Write-WrapLog "PID $Id did not shut down cleanly; force-killing. The server may refuse new launches for a few minutes."
+    Write-WrapLog "PID $Id did not shut down cleanly; force-killing."
     Stop-Process -Id $Id -Force -ErrorAction SilentlyContinue
 }
 
@@ -369,8 +370,8 @@ function Kill-PidFromFile {
 }
 
 function Clear-BridgePointer {
-    # Remove the stale environment pointer so the next launch registers a
-    # fresh environment instead of reusing one that may already be dead.
+    # Remove the environment pointer so the next launch registers a fresh
+    # environment instead of resuming the last one.
     if (Test-Path $bridgePointer) {
         try {
             Move-Item -Force $bridgePointer "$bridgePointer.prev" -ErrorAction Stop
@@ -466,7 +467,8 @@ if ($state.lastGiveupAt) {
 
 $quickExitCount = 0
 $signInNotified = $false
-$signedOutCount = 0
+$signInCount = 0
+$freshEnvironment = $false
 
 while ($true) {
     # Global rate ceiling — enforced across wrapper restarts. If we are
@@ -503,9 +505,10 @@ while ($true) {
         '--debug-file', (QuoteArg $debugLog)
     )
 
-    # Force a fresh environment registration each launch so a server-dropped
-    # environment can never be silently reused into a ghost session.
-    Clear-BridgePointer
+    if ($freshEnvironment) {
+        Clear-BridgePointer
+        $freshEnvironment = $false
+    }
 
     # Resolved per launch because a CLI update can move the executable.
     $cli = Resolve-ClaudeLaunch
@@ -566,7 +569,7 @@ while ($true) {
                 # CLI's pointer location is likely wrong and Clear-BridgePointer
                 # is a silent no-op -- surface that once so it's diagnosable.
                 if (-not $pointerWarned -and -not (Test-Path $bridgePointer)) {
-                    Write-WrapLog "Warning: no bridge pointer at $bridgePointer after session became healthy; fresh-registration defense may be inert (CLI pointer path may have changed)."
+                    Write-WrapLog "Warning: no bridge pointer at $bridgePointer after session became healthy; clearing it after a ghost may have no effect (CLI pointer path may have changed)."
                     $pointerWarned = $true
                 }
             }
@@ -595,6 +598,7 @@ while ($true) {
             Write-WrapLog "GHOST: detected mid-session environment reuse -> stopping PID $($proc.Id) to re-register fresh"
             Stop-RemoteControl $proc.Id
             $reason = "ghost-reuse"
+            $freshEnvironment = $true
             break
         }
 
@@ -615,6 +619,7 @@ while ($true) {
                 Write-WrapLog "RECYCLE: session lived ${aliveSeconds}s and idle ${idleFor}s -> stopping PID $($proc.Id) for fresh registration"
                 Stop-RemoteControl $proc.Id
                 $reason = "lifetime-recycle"
+                $freshEnvironment = $true
                 break
             }
         }
@@ -647,24 +652,31 @@ while ($true) {
     # if it really is signed out, that launch fails at once and lands here.
     $signedOut = $exitedOnItsOwn -and -not $everHealthy -and $proc.ExitCode -ne 0 -and (Test-SignedOutText $errorLines)
     if ($signedOut) {
-        $signedOutCount++
-        Write-WrapLog "SIGNED OUT: PID $($proc.Id) gone ($reason, lifetime=${lifetime}s). Waiting for sign-in (rechecking every ${GiveupCooldownSeconds}s regardless)."
+        # A login only the CLI can see may look the same after signing in
+        # again (its expiry can be blank), so recheck that case sooner.
+        $recheck = $GiveupCooldownSeconds
+        if ($loginAtLaunch -like 'cli:*') { $recheck = [Math]::Min(300, $recheck) }
+        Write-WrapLog "SIGNED OUT: PID $($proc.Id) gone ($reason, lifetime=${lifetime}s). Waiting for sign-in (rechecking in ${recheck}s regardless)."
         if (-not $signInNotified) {
             Show-SignInNotification
             $signInNotified = $true
         }
-        if (Wait-ForSignIn $loginAtLaunch $GiveupCooldownSeconds) {
+        if (Wait-ForSignIn $loginAtLaunch $recheck) {
             # Reconnect promptly after the first sign-in, but back off if new
             # logins keep being rejected, so we don't run into the hourly cap.
-            $delay = if ($signedOutCount -le 1) { 5 } else {
-                [Math]::Min($BaseCooldownSeconds * [Math]::Pow(2, $signedOutCount - 2), $MaxCooldownSeconds)
+            # Rechecks without a new login don't count.
+            $signInCount++
+            $delay = if ($signInCount -le 1) { 5 } else {
+                [Math]::Min($BaseCooldownSeconds * [Math]::Pow(2, $signInCount - 2), $MaxCooldownSeconds)
             }
             Write-WrapLog "Sign-in detected; relaunching in ${delay}s"
             Start-Sleep -Seconds $delay
+        } else {
+            $signInCount = 0
         }
         continue
     }
-    $signedOutCount = 0
+    $signInCount = 0
     if ($everHealthy) { $signInNotified = $false }
 
     # When a recycle/exit should NOT count toward backoff+giveup:
